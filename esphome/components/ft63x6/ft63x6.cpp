@@ -78,53 +78,51 @@ void FT63X6Touchscreen::dump_config() {
 }
 
 void FT63X6Touchscreen::update_touches() {
-  uint16_t touch_id, x, y;
+  // Read the whole touch report in a single I2C transaction.
+  //
+  // The register layout from 0x02 (TD_STATUS) is:
+  //   0x02                     : TD_STATUS (number of touch points in the low nibble)
+  //   0x03..0x08               : point 1: XH, XL, YH, YL, WEIGHT, MISC
+  //   0x09..0x0E               : point 2: XH, XL, YH, YL, WEIGHT, MISC
+  //
+  // Reading this as one burst instead of one transaction per byte matters a lot on slow
+  // buses: the previous per-byte implementation issued 8 transactions for a single finger
+  // (and read several registers twice), which cost ~17ms per poll on a 20kHz bus and
+  // starved the render loop while a finger was held down.
+  static constexpr uint8_t TD_STATUS_REG = 0x02;
+  static constexpr uint8_t POINT_BYTES = 6;
+  static constexpr uint8_t MAX_POINTS = 2;  // FT6236/FT6336 report at most 2 points
 
-  uint8_t touches = this->read_touch_number_();
-  ESP_LOGV(TAG, "Touches found: %d", touches);
-  if ((touches == 0x00) || (touches == 0xff)) {
-    // ESP_LOGD(TAG, "No touches detected");
+  uint8_t report[1 + MAX_POINTS * POINT_BYTES] = {0};
+  if (!this->read_bytes(TD_STATUS_REG, report, sizeof(report))) {
+    ESP_LOGW(TAG, "Failed to read touch report");
     return;
   }
 
-  for (auto point = 0; point < touches; point++) {
-    if (((this->read_touch_event_(point)) & 0x01) == 0) {  // checking event flag bit 6 if it is null
-      touch_id = this->read_touch_id_(point);              // id1 = 0 or 1
-      x = this->read_touch_x_(point);
-      y = this->read_touch_y_(point);
-      if ((x == 0) && (y == 0)) {
-        ESP_LOGW(TAG, "Reporting a (0,0) touch on %d", touch_id);
-      }
-      this->add_raw_touch_position_(touch_id, x, y, this->read_touch_weight_(point));
-    }
+  uint8_t touches = report[0] & 0x0F;
+  ESP_LOGV(TAG, "Touches found: %d", touches);
+  if (touches == 0x00) {
+    // ESP_LOGD(TAG, "No touches detected");
+    return;
   }
-}
+  if (touches > MAX_POINTS)
+    touches = MAX_POINTS;
 
-uint8_t FT63X6Touchscreen::read_touch_number_() { return this->read_byte_(FT63X6_ADDR_TD_STATUS) & 0x0F; }
-// Touch 1 functions
-uint16_t FT63X6Touchscreen::read_touch_x_(uint8_t touch) {
-  uint8_t read_buf[2];
-  read_buf[0] = this->read_byte_(FT63X6_ADDR_TOUCH1_X + (touch * 6));
-  read_buf[1] = this->read_byte_(FT63X6_ADDR_TOUCH1_X + 1 + (touch * 6));
-  return ((read_buf[0] & 0x0f) << 8) | read_buf[1];
-}
-uint16_t FT63X6Touchscreen::read_touch_y_(uint8_t touch) {
-  uint8_t read_buf[2];
-  read_buf[0] = this->read_byte_(FT63X6_ADDR_TOUCH1_Y + (touch * 6));
-  read_buf[1] = this->read_byte_(FT63X6_ADDR_TOUCH1_Y + 1 + (touch * 6));
-  return ((read_buf[0] & 0x0f) << 8) | read_buf[1];
-}
-uint8_t FT63X6Touchscreen::read_touch_event_(uint8_t touch) {
-  return this->read_byte_(FT63X6_ADDR_TOUCH1_X + (touch * 6)) >> 6;
-}
-uint8_t FT63X6Touchscreen::read_touch_id_(uint8_t touch) {
-  return this->read_byte_(FT63X6_ADDR_TOUCH1_ID + (touch * 6)) >> 4;
-}
-uint8_t FT63X6Touchscreen::read_touch_weight_(uint8_t touch) {
-  return this->read_byte_(FT63X6_ADDR_TOUCH1_WEIGHT + (touch * 6));
-}
-uint8_t FT63X6Touchscreen::read_touch_misc_(uint8_t touch) {
-  return this->read_byte_(FT63X6_ADDR_TOUCH1_MISC + (touch * 6)) >> 4;
+  for (uint8_t point = 0; point < touches; point++) {
+    const uint8_t *p = &report[1 + point * POINT_BYTES];
+    // XH holds the 2-bit event flag in bits 7..6; bit 0 of that flag is set for
+    // lift-up/no-event, so only act on the remaining states.
+    if (((p[0] >> 6) & 0x01) != 0)
+      continue;
+    uint16_t touch_id = p[2] >> 4;                    // YH holds the touch id in bits 7..4
+    uint16_t x = ((p[0] & 0x0F) << 8) | p[1];         // XH low nibble + XL
+    uint16_t y = ((p[2] & 0x0F) << 8) | p[3];         // YH low nibble + YL
+    uint8_t weight = p[4];                            // WEIGHT
+    if ((x == 0) && (y == 0)) {
+      ESP_LOGW(TAG, "Reporting a (0,0) touch on %d", touch_id);
+    }
+    this->add_raw_touch_position_(touch_id, x, y, weight);
+  }
 }
 
 uint8_t FT63X6Touchscreen::read_byte_(uint8_t addr) {

@@ -423,22 +423,35 @@ void LvglComponent::flush_cb_(lv_display_t *disp_drv, const lv_area_t *area, uin
   // busy there are bigger problems.
   if (!this->paused_) {
     auto now = millis();
-    if (!this->async_flush_pending_ && this->double_buffer_ && this->rotation_ == display::DISPLAY_ROTATION_0_DEGREES &&
-        this->displays_.size() == 1) {
+    // Hand this buffer to the DMA engine and release it to LVGL immediately, so that rendering of
+    // the next frame overlaps with the transfer of this one. This is safe only because all of the
+    // following hold:
+    //  - two draw buffers are configured, and LVGL swaps buf_act after every flush (see lv_refr.c),
+    //    so the buffer LVGL renders into next is never the one being transferred;
+    //  - start_async_write() drains any in-flight transfer before it touches the SPI bus, and
+    //    therefore also before the next address-window command sequence is sent;
+    //  - this path is taken for a single display with no rotation only.
+    // The transfer itself is finalised in loop()/wait_flush_complete_(), which release the bus.
+    if (this->double_buffer_ && this->rotation_ == display::DISPLAY_ROTATION_0_DEGREES && this->displays_.size() == 1) {
       auto *disp = this->displays_[0];
       if (disp->start_async_write(area->x1, area->y1, lv_area_get_width(area), lv_area_get_height(area),
                                   reinterpret_cast<const uint8_t *>(color_p), display::COLOR_ORDER_RGB, LV_BITNESS,
                                   this->big_endian_, 0, 0, 0)) {
         this->async_flush_pending_ = true;
         this->async_display_ = disp;
-        ESP_LOGVV(TAG, "flush_cb async start, area=%d/%d, %d/%d", area->x1, area->y1, lv_area_get_width(area),
-                  lv_area_get_height(area));
+        ESP_LOGVV(TAG, "flush_cb async start, area=%d/%d, %d/%d, drained in %dms", area->x1, area->y1,
+                  lv_area_get_width(area), lv_area_get_height(area), (int) (millis() - now));
+        lv_display_flush_ready(disp_drv);
         return;
       }
     }
     this->draw_buffer_(area, reinterpret_cast<lv_color_data *>(color_p));
     ESP_LOGVV(TAG, "flush_cb, area=%d/%d, %d/%d took %dms", area->x1, area->y1, lv_area_get_width(area),
               lv_area_get_height(area), (int) (millis() - now));
+  } else if (this->async_flush_pending_) {
+    // Pausing while a transfer is in flight: let it finish before LVGL is told the flush is done,
+    // otherwise the paused screen (or write_random_) could overwrite a buffer still on the wire.
+    this->wait_flush_complete_();
   }
   lv_display_flush_ready(disp_drv);
 }
@@ -939,10 +952,12 @@ void LvglComponent::update() {
 
 void LvglComponent::loop() {
   if (this->async_flush_pending_ && this->async_display_ != nullptr) {
+    // Only finalise the transfer here (this releases the bus/CS). The buffer was already handed
+    // back to LVGL in flush_cb_ so rendering could continue during the transfer; calling
+    // lv_display_flush_ready() here would release a buffer LVGL may already be rendering into.
     if (this->async_display_->update_async_write()) {
       this->async_flush_pending_ = false;
       this->async_display_ = nullptr;
-      lv_display_flush_ready(this->disp_);
     }
   }
   if (this->paused_) {
@@ -990,9 +1005,11 @@ void LvglComponent::static_flush_wait_cb(lv_display_t *disp_drv) {
 }
 
 void LvglComponent::wait_flush_complete_() {
-  // LVGL blocks here before starting the next flush while the previous async write is still in
-  // flight. The SPI transfer completes via interrupt/DMA, so poll the queue here instead of
-  // waiting for loop() (which is blocked inside lv_timer_handler and can never advance).
+  // With asynchronous flushing the buffer is handed back to LVGL as soon as the transfer is
+  // queued (see flush_cb_), so LVGL no longer blocks here between flushes. This is still used
+  // when the component is paused/deinitialised, and as a safety net for callers that need the
+  // panel idle; polling the SPI queue here is required because the transfer completes via
+  // interrupt/DMA and loop() is the only other place that advances it.
   if (this->async_display_ == nullptr)
     return;
   auto deadline = millis() + 1000;

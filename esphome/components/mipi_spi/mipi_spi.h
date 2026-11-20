@@ -119,7 +119,7 @@ class MipiSpi : public display::Display,
   bool start_async_write(int x_start, int y_start, int w, int h, const uint8_t *ptr, display::ColorOrder order,
                          display::ColorBitness bitness, bool big_endian, int x_offset, int y_offset,
                          int x_pad) override {
-    if (this->is_failed() || this->async_in_progress_)
+    if (this->is_failed())
       return false;
     if (!this->use_dma_ || !this->double_buffer_)
       return false;
@@ -131,6 +131,12 @@ class MipiSpi : public display::Display,
       return false;
     }
     if (w <= 0 || h <= 0)
+      return false;
+    // The caller may hand us a new buffer while the transfer of the previous one is still in
+    // flight; that overlap is what lets LVGL render the next frame concurrently. Drain it first:
+    // the address-window commands below must reach the panel after the previous pixel data, and
+    // the bus must not be re-acquired while the async write still owns it.
+    if (!this->sync_wait_())
       return false;
     this->set_addr_window_(x_start, y_start, x_start + w - 1, y_start + h - 1);
     this->enable();
