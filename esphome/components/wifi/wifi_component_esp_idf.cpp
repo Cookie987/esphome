@@ -426,6 +426,10 @@ bool WiFiComponent::wifi_sta_connect_(const WiFiAP &ap) {
   }
 
   if (memcmp(&current_conf, &conf, sizeof(wifi_config_t)) != 0) {  // NOLINT
+    // Requested disconnect to switch networks: the new attempt owns the connection
+    // flags from here, so its event must not clear them or count as a failure.
+    this->requested_disconnect_ = REQUESTED_DISCONNECT_SWITCH;
+    this->expect_disconnect_at_ = millis();
     err = esp_wifi_disconnect();
     if (err != ESP_OK) {
       ESP_LOGV(TAG, "esp_wifi_disconnect failed: %s", esp_err_to_name(err));
@@ -771,6 +775,41 @@ const char *get_disconnect_reason_str(uint8_t reason) {
   }
 }
 
+/// Classify a disconnect reason so consumers can tell a wrong password apart from
+/// a transient drop.
+WiFiDisconnectKind disconnect_kind(uint8_t reason) {
+  switch (reason) {
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_IE_IN_4WAY_DIFFERS:
+    case WIFI_REASON_GROUP_CIPHER_INVALID:
+    case WIFI_REASON_PAIRWISE_CIPHER_INVALID:
+    case WIFI_REASON_AKMP_INVALID:
+    case WIFI_REASON_UNSUPP_RSN_IE_VERSION:
+    case WIFI_REASON_INVALID_RSN_IE_CAP:
+    case WIFI_REASON_802_1X_AUTH_FAILED:
+    case WIFI_REASON_CIPHER_SUITE_REJECTED:
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+      return WIFI_DISCONNECT_KIND_AUTH;
+    // 210/211 mean "the AP is there but its security does not match what we accept",
+    // not "the AP is out of range": report them as an auth problem so callers do not
+    // blame the signal.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+      return WIFI_DISCONNECT_KIND_AUTH;
+#endif
+    case WIFI_REASON_NO_AP_FOUND:
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 0)
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+#endif
+      return WIFI_DISCONNECT_KIND_NOT_FOUND;
+    default:
+      return WIFI_DISCONNECT_KIND_OTHER;
+  }
+}
+
 bool WiFiComponent::wifi_loop_() {
   // Use pop() directly instead of empty() — pop() costs 1 memw (acquire on tail_),
   // while empty() costs 2 memw (acquire on both head_ and tail_) on Xtensa.
@@ -862,13 +901,26 @@ void WiFiComponent::wifi_process_event_(IDFWiFiEvent *data) {
 
   } else if (data->event_base == WIFI_EVENT && data->event_id == WIFI_EVENT_STA_DISCONNECTED) {
     const auto &it = data->data.sta_disconnected;
-    if (it.reason == WIFI_REASON_NO_AP_FOUND) {
+    // A disconnect we just asked for (switching networks, restarting the adapter, ...) is
+    // not a failed attempt. The marker is time-boxed so a stale one cannot swallow a real
+    // disconnect later on.
+    RequestedDisconnect requested =
+        (millis() - this->expect_disconnect_at_) < 3000 ? this->requested_disconnect_ : REQUESTED_DISCONNECT_NONE;
+    this->requested_disconnect_ = REQUESTED_DISCONNECT_NONE;
+    const bool switching = requested == REQUESTED_DISCONNECT_SWITCH;
+
+    if (it.reason == WIFI_REASON_ROAMING) {
+      ESP_LOGI(TAG, "Disconnected ssid='%.*s' reason='Station Roaming'", it.ssid_len, (const char *) it.ssid);
+      return;
+    }
+    if (requested != REQUESTED_DISCONNECT_NONE) {
+      // Not a connection failure: we are the ones who asked for it.
+      ESP_LOGV(TAG, "Disconnected ssid='%.*s' reason='%s' (%s)", it.ssid_len, (const char *) it.ssid,
+               get_disconnect_reason_str(it.reason), switching ? "switching" : "requested");
+    } else if (it.reason == WIFI_REASON_NO_AP_FOUND) {
       ESP_LOGW(TAG, "Disconnected ssid='%.*s' reason='Probe Request Unsuccessful'", it.ssid_len,
                (const char *) it.ssid);
       s_sta_connect_not_found = true;
-    } else if (it.reason == WIFI_REASON_ROAMING) {
-      ESP_LOGI(TAG, "Disconnected ssid='%.*s' reason='Station Roaming'", it.ssid_len, (const char *) it.ssid);
-      return;
     } else {
       char bssid_s[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
       format_mac_addr_upper(it.bssid, bssid_s);
@@ -876,9 +928,40 @@ void WiFiComponent::wifi_process_event_(IDFWiFiEvent *data) {
                (const char *) it.ssid, bssid_s, get_disconnect_reason_str(it.reason));
       s_sta_connect_error = true;
     }
-    s_sta_connected = false;
-    s_sta_connecting = false;
-    error_from_callback_ = true;
+    if (requested == REQUESTED_DISCONNECT_NONE) {
+      // Record why the link went down so UI/automation code can report a real cause.
+      // A driver-initiated roam returned above, and a requested disconnect is no failure.
+      this->last_disconnect_reason_ = it.reason;
+      this->last_disconnect_reason_str_ = get_disconnect_reason_str(it.reason);
+      this->last_disconnect_at_ = millis();
+      this->last_disconnect_kind_ = disconnect_kind(it.reason);
+      size_t ssid_len = std::min<size_t>(it.ssid_len, sizeof(this->last_disconnect_ssid_) - 1);
+      memcpy(this->last_disconnect_ssid_, it.ssid, ssid_len);
+      this->last_disconnect_ssid_[ssid_len] = '\0';
+
+      // A tentative network the AP rejects (wrong password / incompatible security) will
+      // never succeed by retrying other saved networks, so give up on it right away and go
+      // back to the network that worked. Deferred: reloading the list may reconnect.
+      if (!this->pending_wifi_ssid_.empty() && this->last_disconnect_kind_ == WIFI_DISCONNECT_KIND_AUTH &&
+          this->pending_wifi_ssid_ == this->last_disconnect_ssid_) {
+        ESP_LOGW(TAG, "Saved-network candidate " LOG_SECRET("'%s'") " rejected, reverting",
+                 this->pending_wifi_ssid_.c_str());
+        this->set_timeout(1, [this]() {
+          if (!this->pending_wifi_ssid_.empty()) {
+            this->revert_pending_wifi_();
+          }
+        });
+      }
+    }
+    // A switch leaves the flags to the attempt that takes over; only a teardown (or a real
+    // disconnect) ends the association from the component's point of view.
+    if (!switching) {
+      s_sta_connected = false;
+      s_sta_connecting = false;
+    }
+    if (requested == REQUESTED_DISCONNECT_NONE) {
+      error_from_callback_ = true;
+    }
     // Refresh is_connected() cache; error_from_callback_ makes it false.
     this->update_connected_state_();
 #ifdef USE_WIFI_CONNECT_STATE_LISTENERS
@@ -1254,7 +1337,13 @@ network::IPAddress WiFiComponent::wifi_soft_ap_ip() {
 }
 #endif  // USE_WIFI_AP
 
-bool WiFiComponent::wifi_disconnect_() { return esp_wifi_disconnect(); }
+bool WiFiComponent::wifi_disconnect_() {
+  // We asked for this, so the event it produces must not be counted as a failed
+  // connection attempt (that would abort the attempt we are about to start).
+  this->requested_disconnect_ = REQUESTED_DISCONNECT_TEARDOWN;
+  this->expect_disconnect_at_ = millis();
+  return esp_wifi_disconnect();
+}
 
 bssid_t WiFiComponent::wifi_bssid() {
   bssid_t bssid{};

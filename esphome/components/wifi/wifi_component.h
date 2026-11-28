@@ -361,6 +361,18 @@ enum WiFiPowerSaveMode : uint8_t {
   WIFI_POWER_SAVE_HIGH,
 };
 
+/// Why the station last left the network, classified for UI/automation consumers.
+enum WiFiDisconnectKind : uint8_t {
+  /// No disconnect yet, or the platform does not classify reasons.
+  WIFI_DISCONNECT_KIND_UNKNOWN = 0,
+  /// The AP rejected the join: wrong password or unsupported security.
+  WIFI_DISCONNECT_KIND_AUTH,
+  /// The AP was not found (out of range, hidden, or on the wrong band).
+  WIFI_DISCONNECT_KIND_NOT_FOUND,
+  /// Anything else, typically transient (beacon loss, AP reboot, channel change).
+  WIFI_DISCONNECT_KIND_OTHER,
+};
+
 enum WifiMinAuthMode : uint8_t {
   WIFI_MIN_AUTH_MODE_WPA = 0,
   WIFI_MIN_AUTH_MODE_WPA2,
@@ -470,8 +482,36 @@ class WiFiComponent final : public Component {
 
   void enable();
   void disable();
+  /** Drop the association on request and stay disconnected until a new attempt is asked for.
+   *
+   * Unlike disable(), the radio stays up: scans keep working and the device simply sits
+   * there without a network. The state machine will not reconnect on its own, so this is
+   * the "disconnect" a UI shows for the network it is currently on.
+   */
+  void disconnect_wifi();
+  /// Undo disconnect_wifi(): connect to the selected saved network again.
+  void reconnect_wifi();
+  bool is_manually_disconnected() const { return this->manual_disconnect_; }
   bool is_disabled() { return this->state_ == WIFI_COMPONENT_STATE_DISABLED; }
   void start_scanning();
+  /** Start a scan for scan-result consumers (UI, portal) while keeping the connection.
+   *
+   * Unlike start_scanning(), this never enters WIFI_COMPONENT_STATE_STA_SCANNING and
+   * therefore never runs check_scanning_finished()/start_connecting(): a connected station
+   * stays associated and no reconnect is triggered. On ESP32 the driver performs this as a
+   * background scan (it returns to the home channel between channels), so the connection
+   * survives, though traffic stalls for the duration of the scan.
+   *
+   * It also works while the component is not connected (that is exactly when a user needs
+   * to pick a network), as long as the connection state machine is not mid-scan/-connect.
+   *
+   * The scan-done handler stores the results and notifies the scan-results listeners
+   * (e.g. the wifi_info scan_results text sensor) on its own.
+   *
+   * @return true if a scan was started, false if it cannot be started right now
+   *         (disabled, a connect-flow scan/attempt is running, or the driver is busy).
+   */
+  bool request_scan_results();
   void check_scanning_finished();
   void start_connecting(const WiFiAP &ap);
   // Backward compatibility overload - ignores 'two' parameter
@@ -484,6 +524,17 @@ class WiFiComponent final : public Component {
   void set_reboot_timeout(uint32_t reboot_timeout) { this->reboot_timeout_ = reboot_timeout; }
 
   bool is_connected() const { return this->connected_; }
+
+  /// Reason code of the most recent disconnect (0 = none since boot).
+  uint8_t get_last_disconnect_reason() const { return this->last_disconnect_reason_; }
+  /// Human readable text of the most recent disconnect, "" if none has happened.
+  const char *get_last_disconnect_reason_str() const { return this->last_disconnect_reason_str_; }
+  /// millis() timestamp of the most recent disconnect, 0 if none since boot.
+  uint32_t get_last_disconnect_at() const { return this->last_disconnect_at_; }
+  /// Classification of the most recent disconnect.
+  WiFiDisconnectKind get_last_disconnect_kind() const { return this->last_disconnect_kind_; }
+  /// SSID the most recent disconnect event reported, "" when none has happened.
+  const char *get_last_disconnect_ssid() const { return this->last_disconnect_ssid_; }
 
   /// True while a post-connect roaming scan holds the radio off-channel.
   bool is_roaming_scan_active() const { return this->roaming_state_ == RoamingState::SCANNING; }
@@ -527,6 +578,29 @@ class WiFiComponent final : public Component {
   void reload_saved_wifi_stas();
   /// Reload saved WiFi STAs and prefer connecting to the given SSID (empty = default priority order)
   void reload_saved_wifi_stas(const char *preferred_ssid);
+
+  /** Try a network without persisting it first ("save only what works").
+   *
+   * The credentials are added to the in-memory list (candidate first) and a connection
+   * attempt is started, but nothing is written to /data/wifilist.json yet. The entry is
+   * persisted only once the station is actually associated to that network; if the
+   * component falls back to another saved network, or the attempt is cancelled with
+   * cancel_pending_wifi(), the in-memory change is reverted. A wrong password therefore
+   * never survives a reboot and never displaces a working network.
+   *
+   * @return true if a connection attempt was started.
+   */
+  bool try_connect_wifi(const char *ssid, const char *password);
+  bool try_connect_wifi(const std::string &ssid, const std::string &password) {
+    return this->try_connect_wifi(ssid.c_str(), password.c_str());
+  }
+  /// Give up on a pending try_connect_wifi(); the in-memory change is reverted. If the
+  /// attempt did connect in the meantime the credentials are kept instead.
+  void cancel_pending_wifi();
+  /// True while a try_connect_wifi() attempt has not been committed or reverted yet.
+  bool has_pending_wifi() const { return !this->pending_wifi_ssid_.empty(); }
+  /// SSID of the pending unsaved attempt, "" when there is none.
+  const char *get_pending_wifi_ssid() const { return this->pending_wifi_ssid_.c_str(); }
 
   // ========== INTERNAL METHODS ==========
   // (In most use cases you won't need these)
@@ -843,13 +917,27 @@ class WiFiComponent final : public Component {
   int8_t find_saved_wifi_index_(const SavedWifiSettingsArray &array, const char *ssid) const;
   void rebuild_sta_from_saved_wifi_array_(const SavedWifiSettingsArray &array, const char *preferred_ssid = nullptr);
 
+  /// Persist the pending try_connect_wifi() credentials (station is associated to them)
+  void commit_pending_wifi_();
+  /// Drop the pending try_connect_wifi() candidate and reload the persisted list
+  void revert_pending_wifi_();
+  /// Start connecting to the pending candidate once no scan owns the radio
+  void connect_pending_wifi_();
+  /// Forget a pending attempt without side effects (used when other code rewrites the list)
+  void clear_pending_wifi_() {
+    this->pending_wifi_ssid_.clear();
+    this->pending_wifi_password_.clear();
+    this->pending_wifi_attempts_ = 0;
+  }
+
   /// Returns true when the given SSID is present in the current saved STA list
   bool ssid_in_sta_list_(const std::string &ssid) const;
   /// Load saved WiFi credentials from LittleFS /data/wifilist.json
   bool load_creds_from_littlefs_(const char *preferred_ssid = nullptr);
   /// Save current saved WiFi credentials to LittleFS /data/wifilist.json
   bool save_creds_to_littlefs_();
-  /// Migrate saved WiFi credentials from NVS to LittleFS (backward compatibility)
+  /// One-time, read-only import of credentials stored in NVS by older versions.
+  /// Writes the JSON file only; the network list is never written back to NVS.
   void migrate_nvs_to_littlefs_();
 
   // Post-connect roaming methods
@@ -919,7 +1007,11 @@ class WiFiComponent final : public Component {
   // Large/pointer-aligned members first
   FixedVector<WiFiAP> sta_;
   std::vector<WiFiSTAPriority> sta_priorities_;
-  // Guarded by ScanResultsLock (see below this class)
+  // Candidate of a try_connect_wifi() attempt that is not persisted yet ("" = none)
+  std::string pending_wifi_ssid_;
+  std::string pending_wifi_password_;
+  // Network the device was on before the attempt, restored when the attempt has to roll back
+  std::string pending_wifi_previous_ssid_;  // Guarded by ScanResultsLock (see below this class)
   wifi_scan_vector_t<WiFiScanResult> scan_result_;
 #ifdef WIFI_SCAN_RESULTS_LOCK_ENABLED
   Mutex scan_result_lock_;
@@ -952,6 +1044,11 @@ class WiFiComponent final : public Component {
 
   // Post-connect roaming constants
   static constexpr uint32_t ROAMING_CHECK_INTERVAL = 5 * 60 * 1000;  // 5 minutes
+  // Polling used to postpone a try_connect_wifi() until a running scan released the radio
+  static constexpr uint32_t SCAN_WAIT_POLL_MS = 200;
+  static constexpr uint32_t SCAN_WAIT_MAX_MS = 4000;
+  // Real failures of a tentative candidate before it is abandoned and the saved list wins
+  static constexpr uint8_t PENDING_WIFI_MAX_ATTEMPTS = 3;
   static constexpr int8_t ROAMING_MIN_IMPROVEMENT = 10;              // dB
   static constexpr int8_t ROAMING_GOOD_RSSI = -49;                   // Skip scan if signal is excellent
   static constexpr uint8_t ROAMING_MAX_ATTEMPTS = 3;
@@ -964,6 +1061,27 @@ class WiFiComponent final : public Component {
   float output_power_{NAN};
   uint32_t action_started_;
   uint32_t last_connected_{0};
+  uint32_t last_disconnect_at_{0};
+  // Time already spent waiting for a scan to release the radio (try_connect_wifi)
+  uint32_t pending_wifi_waited_ms_{0};
+  // Points into a static string literal owned by the platform disconnect-reason helper
+  const char *last_disconnect_reason_str_{""};
+  // SSID reported by the last disconnect event (empty = none yet)
+  char last_disconnect_ssid_[SSID_BUFFER_SIZE]{};
+  // Set right before a disconnect we asked for, so its event is not mistaken for a
+  // failed connection attempt (see the STA_DISCONNECTED handler)
+  uint32_t expect_disconnect_at_{0};
+  // Why we asked for the disconnect: SWITCH means a new attempt immediately follows and
+  // owns the connection flags, TEARDOWN means the link is being shut down for real.
+  enum RequestedDisconnect : uint8_t {
+    REQUESTED_DISCONNECT_NONE = 0,
+    REQUESTED_DISCONNECT_SWITCH,
+    REQUESTED_DISCONNECT_TEARDOWN,
+  } requested_disconnect_{REQUESTED_DISCONNECT_NONE};
+  // Real (not self-caused) failures of the pending try_connect_wifi() candidate
+  uint8_t pending_wifi_attempts_{0};
+  // Set by disconnect_wifi(): the link was dropped on purpose, do not auto-reconnect
+  bool manual_disconnect_{false};
 #ifdef USE_WIFI_AP_EXCLUSIVE
   uint32_t ap_exclusive_changed_{0};  // When the AP was last started or paused
 #endif
@@ -997,6 +1115,8 @@ class WiFiComponent final : public Component {
   uint8_t roaming_attempts_{0};
   uint8_t cooldown_failures_{0};
   uint8_t cooldown_off_attempts_{0};
+  uint8_t last_disconnect_reason_{0};
+  WiFiDisconnectKind last_disconnect_kind_{WIFI_DISCONNECT_KIND_UNKNOWN};
 #if defined(USE_ESP32) && defined(USE_WIFI_RUNTIME_ROAMING_SUPPRESSION)
   // Count of active roaming-suppression requests. Incremented/decremented from any task
   // (e.g. audio playback), read in loop(). Roaming scans are paused while non-zero.
@@ -1060,6 +1180,9 @@ class WiFiComponent final : public Component {
   bool handled_connected_state_{false};
 #endif
   bool scan_done_{false};
+  /// True while the scan in flight was started by request_scan_results(), i.e. it belongs
+  /// to a scan-results consumer and must not drive the connect state machine.
+  bool manual_scan_{false};
   bool ap_setup_{false};
   bool ap_started_{false};
 #ifdef USE_WIFI_AP_EXCLUSIVE

@@ -420,6 +420,8 @@ static constexpr uint32_t WIFI_SCAN_TIMEOUT_MS = 15000;
 /// cascading failures: the subsequent scan will also fail because the WiFi driver is
 /// still busy with the previous connection attempt.
 static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 25000;
+/// Grace period after starting an attempt during which an IDLE driver status is not a failure
+static constexpr uint32_t WIFI_CONNECT_IDLE_GRACE_MS = 2000;
 
 static constexpr uint8_t get_max_retries_for_phase(WiFiRetryPhase phase) {
   switch (phase) {
@@ -690,9 +692,10 @@ void WiFiComponent::start() {
   ESP_LOGCONFIG(TAG, "Starting");
   this->last_connected_ = millis();
 
-  // Load saved WiFi credentials from LittleFS
+  // Load saved WiFi credentials from LittleFS. That JSON file is the storage of record:
+  // NVS is only read once, as a legacy source, and never written back.
   if (!this->load_creds_from_littlefs_()) {
-    // File not found or invalid — try migrating from NVS (backward compatibility)
+    // File not found or invalid — import credentials that older versions kept in NVS
     this->migrate_nvs_to_littlefs_();
   }
 
@@ -907,7 +910,7 @@ void WiFiComponent::loop() {
     provisioning_closed =
         provisioning::global_provisioning_manager != nullptr && provisioning::global_provisioning_manager->closed();
 #endif
-    if (this->has_ap() && !this->ap_setup_ && !provisioning_closed) {
+    if (this->has_ap() && !this->ap_setup_ && !provisioning_closed && !this->manual_disconnect_) {
       if (this->ap_timeout_ != 0 &&
           (now - this->last_connected_ > this->ap_timeout_)
 #ifdef USE_WIFI_AP_EXCLUSIVE
@@ -946,7 +949,9 @@ void WiFiComponent::loop() {
 
 #endif
 
-    if (!this->has_ap() && this->reboot_timeout_ != 0) {
+    // While disconnected on purpose the device is not "failing to connect", so neither the
+    // fallback AP nor the reboot timeout should fire.
+    if (!this->manual_disconnect_ && !this->has_ap() && this->reboot_timeout_ != 0) {
       if (now - this->last_connected_ > this->reboot_timeout_) {
         bool suppress = false;
 #ifdef USE_PROVISIONING
@@ -1181,6 +1186,14 @@ void WiFiComponent::reload_saved_wifi_stas() {
 void WiFiComponent::reload_saved_wifi_stas(const char *preferred_ssid) {
   ESP_LOGI(TAG, "Reloading saved WiFi STAs from LittleFS");
 
+  // Reloading replaces the in-memory list, which is where an unsaved try_connect_wifi()
+  // candidate lives. Abandon that attempt explicitly so it can never be committed later.
+  if (!this->pending_wifi_ssid_.empty()) {
+    ESP_LOGD(TAG, "Abandoning pending WiFi attempt for " LOG_SECRET("'%s'") " (list reloaded)",
+             this->pending_wifi_ssid_.c_str());
+    this->clear_pending_wifi_();
+  }
+
   // Snapshot what we are currently doing so the refresh below can avoid
   // needlessly tearing down a working connection or an in-flight attempt.
   std::string connected_ssid;
@@ -1196,7 +1209,13 @@ void WiFiComponent::reload_saved_wifi_stas(const char *preferred_ssid) {
 
   bool keep_current = false;
   if (this->load_creds_from_littlefs_(preferred_ssid)) {
-    if (!connected_ssid.empty() && this->ssid_in_sta_list_(connected_ssid)) {
+    // A caller that names a network is asking to switch to it. Keeping the current link
+    // just because it is still in the list would silently ignore that request (and then
+    // leave the caller waiting for a connection that never starts).
+    const bool wants_switch =
+        preferred_ssid != nullptr && preferred_ssid[0] != '\0' && !connected_ssid.empty() &&
+        connected_ssid != preferred_ssid;
+    if (!wants_switch && !connected_ssid.empty() && this->ssid_in_sta_list_(connected_ssid)) {
       // Already connected to a network that is still in the (possibly updated)
       // saved list. Keep the connection — no need to bounce it.
       keep_current = true;
@@ -1205,10 +1224,11 @@ void WiFiComponent::reload_saved_wifi_stas(const char *preferred_ssid) {
       // An attempt is in flight toward target_ssid. Don't interrupt it when the
       // refreshed list still contains that network and the caller didn't request
       // a specific different network.
-      if (preferred_ssid == nullptr && !target_ssid.empty() && this->ssid_in_sta_list_(target_ssid)) {
+      if (!wants_switch && preferred_ssid == nullptr && !target_ssid.empty() &&
+          this->ssid_in_sta_list_(target_ssid)) {
         keep_current = true;
       }
-    } else if (state_before == WIFI_COMPONENT_STATE_STA_SCANNING) {
+    } else if (state_before == WIFI_COMPONENT_STATE_STA_SCANNING && !wants_switch) {
       // A scan is in flight; when it completes, the scan-based selection matches
       // against the refreshed sta_ list, so interrupting would only waste time.
       keep_current = true;
@@ -1296,6 +1316,8 @@ bool WiFiComponent::save_creds_to_littlefs_() {
 }
 
 void WiFiComponent::migrate_nvs_to_littlefs_() {
+  // Read-only migration: pulls credentials written by older ESPHome versions out of NVS
+  // and stores them in /data/wifilist.json. Nothing is ever written back to NVS.
   ESP_LOGI(TAG, "Attempting to migrate WiFi credentials from NVS to LittleFS");
   uint32_t hash = App.get_config_version_hash();
 
@@ -1467,12 +1489,15 @@ void WiFiComponent::save_wifi_sta(const char *ssid, const char *password) {
   this->rebuild_sta_from_saved_wifi_array_(array, ssid);
   this->save_creds_to_littlefs_();
   this->skip_cooldown_next_cycle_ = true;
+  // The list is being replaced authoritatively, so any tentative candidate is moot.
+  this->clear_pending_wifi_();
 
   this->connect_soon_();
 }
 
 void WiFiComponent::clear_saved_wifi_stas() {
   this->clear_sta();
+  this->clear_pending_wifi_();
   // Write empty array to LittleFS
   JsonDocument doc;
   doc["statusCode"] = 200;
@@ -1518,10 +1543,36 @@ void WiFiComponent::delete_wifi_stas(const char *ssid) {
     }
   }
   if (modified) {
+    // Remember what we are using before the list is rebuilt: forgetting an entry that is
+    // not in use must not disturb the running connection.
+    char current_buf[SSID_BUFFER_SIZE];
+    std::string current_ssid;
+    if (this->connected_)
+      current_ssid = wifi_ssid_to(current_buf);
+    std::string target_ssid;
+    if (const WiFiAP *selected = this->get_selected_sta_(); selected != nullptr)
+      target_ssid = selected->get_ssid().str();
+    const bool removing_current = !current_ssid.empty() && current_ssid == ssid;
+    const bool removing_target = !target_ssid.empty() && target_ssid == ssid;
+
     this->sanitize_saved_wifi_array_(array);
-    this->rebuild_sta_from_saved_wifi_array_(array);
+    // Keep the selection on the network we are actually on, so it does not jump to the
+    // first entry just because an unrelated one was removed.
+    this->rebuild_sta_from_saved_wifi_array_(array, current_ssid.empty() ? nullptr : current_ssid.c_str());
     this->save_creds_to_littlefs_();
+
+    if (!removing_current && !removing_target) {
+      ESP_LOGD(TAG, "Forgot WiFi STA " LOG_SECRET("'%s'") " without touching the connection", ssid);
+      return;
+    }
+
     this->connect_soon_();
+    // Forgetting the network we are on has to actually drop the link, otherwise the
+    // device keeps running on credentials it no longer has and comes back only by luck.
+    if (!this->has_sta() && this->connected_) {
+      ESP_LOGI(TAG, "Last saved WiFi network removed, disconnecting");
+      this->wifi_disconnect_();
+    }
   }
 }
 
@@ -1565,6 +1616,7 @@ void WiFiComponent::append_wifi_sta(const char *ssid, const char *password) {
 
       this->rebuild_sta_from_saved_wifi_array_(array, ssid);
       this->save_creds_to_littlefs_();
+      this->clear_pending_wifi_();
       return;
     }
   }
@@ -1580,9 +1632,136 @@ void WiFiComponent::append_wifi_sta(const char *ssid, const char *password) {
   this->sanitize_saved_wifi_array_(array);
   this->rebuild_sta_from_saved_wifi_array_(array, ssid);
   this->save_creds_to_littlefs_();
+  this->clear_pending_wifi_();
 
   ESP_LOGI(TAG, "WiFi STA '%s' appended successfully (total: %d/%d)", ssid, array.count,
            SavedWifiSettingsArray::MAX_SAVED);
+}
+
+bool WiFiComponent::try_connect_wifi(const char *ssid, const char *password) {
+  if (ssid == nullptr || ssid[0] == '\0') {
+    ESP_LOGW(TAG, "Cannot try a WiFi network with an empty SSID");
+    return false;
+  }
+  if (this->state_ == WIFI_COMPONENT_STATE_DISABLED) {
+    ESP_LOGW(TAG, "Cannot try a WiFi network while WiFi is disabled");
+    return false;
+  }
+  const char *safe_password = password != nullptr ? password : "";
+
+  // Already on that network: do nothing. In particular do not persist the typed password,
+  // which may differ from the one the live association is using.
+  char current_ssid_buf[SSID_BUFFER_SIZE];
+  if (this->connected_ && std::string(wifi_ssid_to(current_ssid_buf)) == ssid) {
+    ESP_LOGI(TAG, "Already connected to " LOG_SECRET("'%s'") ", nothing to do", ssid);
+    this->clear_pending_wifi_();
+    return true;
+  }
+
+  // Remember what we are leaving, so a failed attempt can return to it instead of landing
+  // on whichever network happens to be first in the saved list.
+  this->pending_wifi_previous_ssid_ = this->connected_ ? std::string(wifi_ssid_to(current_ssid_buf)) : std::string();
+
+  // Build the candidate list in RAM only: the candidate first (so the state machine
+  // targets it), then everything already saved, minus a stale entry for the same SSID.
+  // Nothing is written to LittleFS here, so a wrong password cannot survive a reboot.
+  SavedWifiSettingsArray array{};
+  array.count = 0;
+  auto append_entry = [&array](const char *entry_ssid, const char *entry_password) {
+    if (array.count >= SavedWifiSettingsArray::MAX_SAVED)
+      return;
+    SavedWifiSettings &entry = array.entries[array.count++];
+    strncpy(entry.ssid, entry_ssid, sizeof(entry.ssid) - 1);
+    strncpy(entry.password, entry_password, sizeof(entry.password) - 1);
+  };
+
+  append_entry(ssid, safe_password);
+  for (const auto &ap : this->sta_) {
+    if (ap.get_ssid() == ssid)
+      continue;
+    std::string old_ssid = ap.get_ssid().str();
+    std::string old_password = ap.get_password().str();
+    append_entry(old_ssid.c_str(), old_password.c_str());
+  }
+
+  this->pending_wifi_ssid_ = ssid;
+  this->pending_wifi_password_ = safe_password;
+  this->pending_wifi_attempts_ = 0;
+
+  this->sanitize_saved_wifi_array_(array);
+  this->rebuild_sta_from_saved_wifi_array_(array, ssid);
+  this->skip_cooldown_next_cycle_ = true;
+
+  // A UI/roaming scan may still own the radio. ESP-IDF aborts the channel scan when a
+  // connect is issued and then reports "AP not found" (201) even though the AP is right
+  // there, so wait for the scan to finish before connecting.
+  if (!this->scan_done_ && (this->manual_scan_ || this->is_roaming_scan_active())) {
+    ESP_LOGD(TAG, "Waiting for the running scan to finish before connecting");
+    this->set_timeout(SCAN_WAIT_POLL_MS, [this]() { this->connect_pending_wifi_(); });
+  } else {
+    this->connect_pending_wifi_();
+  }
+  return true;
+}
+
+void WiFiComponent::connect_pending_wifi_() {
+  if (this->pending_wifi_ssid_.empty())
+    return;
+  // Still scanning: poll again, bounded so a stuck scan cannot swallow the attempt.
+  if (!this->scan_done_ && (this->manual_scan_ || this->is_roaming_scan_active()) &&
+      this->pending_wifi_waited_ms_ < SCAN_WAIT_MAX_MS) {
+    this->pending_wifi_waited_ms_ += SCAN_WAIT_POLL_MS;
+    this->set_timeout(SCAN_WAIT_POLL_MS, [this]() { this->connect_pending_wifi_(); });
+    return;
+  }
+  this->pending_wifi_waited_ms_ = 0;
+  ESP_LOGI(TAG, "Trying WiFi " LOG_SECRET("'%s'") " without saving it yet", this->pending_wifi_ssid_.c_str());
+  this->connect_soon_();
+}
+
+void WiFiComponent::commit_pending_wifi_() {
+  if (this->pending_wifi_ssid_.empty())
+    return;
+  // Called only once the station is associated to the candidate: that is the proof the
+  // credentials work, which is the moment they may be written to flash. sta_ already
+  // holds the candidate, so persisting the list is enough.
+  this->save_creds_to_littlefs_();
+  ESP_LOGI(TAG, "Saved verified WiFi credentials for " LOG_SECRET("'%s'"), this->pending_wifi_ssid_.c_str());
+  this->clear_pending_wifi_();
+  this->pending_wifi_previous_ssid_.clear();
+}
+
+void WiFiComponent::revert_pending_wifi_() {
+  std::string previous = this->pending_wifi_previous_ssid_;
+  this->clear_pending_wifi_();
+  this->pending_wifi_previous_ssid_.clear();
+  // The candidate only ever lived in RAM, so reloading the persisted list drops it. Prefer
+  // the network we were on before the attempt: that is what "roll back" has to mean.
+  const char *preferred = previous.empty() ? nullptr : previous.c_str();
+  if (!this->load_creds_from_littlefs_(preferred)) {
+    this->reload_saved_wifi_stas(preferred);
+    return;
+  }
+  if (this->connected_ && this->ssid_in_sta_list_(previous)) {
+    // Still associated (the attempt never got as far as disconnecting): keep the link.
+    ESP_LOGD(TAG, "Reverted candidate, keeping current connection");
+    return;
+  }
+  this->connect_soon_();
+}
+
+void WiFiComponent::cancel_pending_wifi() {
+  if (this->pending_wifi_ssid_.empty())
+    return;
+  // The attempt may have succeeded between the caller's timeout and this call: keep the
+  // credentials instead of throwing away a working network.
+  char ssid_buf[SSID_BUFFER_SIZE];
+  if (this->connected_ && std::string(wifi_ssid_to(ssid_buf)) == this->pending_wifi_ssid_) {
+    this->commit_pending_wifi_();
+    return;
+  }
+  ESP_LOGD(TAG, "Cancelling pending WiFi attempt for " LOG_SECRET("'%s'"), this->pending_wifi_ssid_.c_str());
+  this->revert_pending_wifi_();
 }
 
 void WiFiComponent::connect_soon_() {
@@ -1628,7 +1807,12 @@ void WiFiComponent::connect_soon_() {
   this->retry_phase_ = WiFiRetryPhase::INITIAL_CONNECT;
   this->clear_roaming_state_();
   this->scan_done_ = false;
-  this->scan_result_.clear();
+  // Scan results are only worth dropping when nobody keeps them: a scan-results consumer
+  // (UI, portal) shows the last list while the reconnect below runs, so wiping it here
+  // would blank the list for the whole connection attempt.
+  if (!this->keep_scan_results_) {
+    this->scan_result_.clear();
+  }
   this->has_completed_scan_after_captive_portal_start_ = false;
 
   if (this->state_ == WIFI_COMPONENT_STATE_STA_SCANNING || this->state_ == WIFI_COMPONENT_STATE_STA_CONNECTING ||
@@ -1739,6 +1923,15 @@ void WiFiComponent::start_connecting(const WiFiAP &ap) {
   // enters COOLDOWN without calling start_connecting(), and ESP8266 clears it again
   // after wifi_station_connect(), whose callbacks fire synchronously.
   this->error_from_callback_ = false;
+  // A connection attempt always ends a manual disconnect.
+  this->manual_disconnect_ = false;
+  // Forget the previous attempt's disconnect info as well, so callers reporting on this
+  // attempt cannot surface a stale reason from an earlier, unrelated failure.
+  this->last_disconnect_at_ = 0;
+  this->last_disconnect_kind_ = WIFI_DISCONNECT_KIND_UNKNOWN;
+  this->last_disconnect_reason_ = 0;
+  this->last_disconnect_reason_str_ = "";
+  this->last_disconnect_ssid_[0] = '\0';
 
   if (!this->wifi_sta_connect_(ap)) {
     ESP_LOGE(TAG, "wifi_sta_connect_ failed");
@@ -1846,6 +2039,8 @@ void WiFiComponent::enable() {
     return;
 
   ESP_LOGD(TAG, "Enabling");
+  // Re-enabling (or the user asking for a scan/connect) ends a manual disconnect.
+  this->manual_disconnect_ = false;
   this->state_ = WIFI_COMPONENT_STATE_OFF;
 #ifdef USE_ESP32
   // Idempotent — only allocates DMA buffers + netifs on the first call. After this,
@@ -1865,10 +2060,38 @@ void WiFiComponent::disable() {
   this->wifi_mode_(false, false);
 }
 
+void WiFiComponent::disconnect_wifi() {
+  if (this->state_ == WIFI_COMPONENT_STATE_DISABLED || !this->has_sta())
+    return;
+
+  ESP_LOGI(TAG, "Disconnecting on request");
+  // Remember that the link was dropped on purpose: loop() must not treat it as a lost
+  // connection and start reconnecting behind the user's back.
+  this->manual_disconnect_ = true;
+  this->wifi_disconnect_();
+  // Park the state machine; start_connecting()/enable() pick it up again.
+  this->state_ = WIFI_COMPONENT_STATE_OFF;
+  this->update_connected_state_();
+  // Do not let the fallback AP think the device has been offline for a while.
+  this->last_connected_ = millis();
+#ifdef USE_WIFI_CONNECT_STATE_LISTENERS
+  this->notify_disconnect_state_listeners_();
+#endif
+}
+
+void WiFiComponent::reconnect_wifi() {
+  if (!this->has_sta() || this->state_ == WIFI_COMPONENT_STATE_DISABLED)
+    return;
+  this->manual_disconnect_ = false;
+  this->skip_cooldown_next_cycle_ = true;
+  this->connect_soon_();
+}
+
 void WiFiComponent::start_scanning() {
   this->action_started_ = millis();
   ESP_LOGD(TAG, "Starting scan");
-  if (!this->wifi_scan_start_(this->passive_scan_)) {
+  // The connect flow owns the next scan, whatever a UI request left behind.
+  this->manual_scan_ = false;  if (!this->wifi_scan_start_(this->passive_scan_)) {
     ESP_LOGW(TAG, "Scan start failed");
     this->scan_done_ = false;
     this->scan_result_.clear();
@@ -1881,6 +2104,37 @@ void WiFiComponent::start_scanning() {
   if (this->has_sta()) {
     this->state_ = WIFI_COMPONENT_STATE_STA_SCANNING;
   }
+}
+
+bool WiFiComponent::request_scan_results() {
+  if (this->is_disabled() || !this->has_sta())
+    return false;
+
+  // A scan already owns the radio: the connect flow is scanning, or a post-connect
+  // roaming scan is off-channel. The driver does not support concurrent scans, so a
+  // second request would only fail. Mid-association it refuses with ESP_ERR_WIFI_STATE.
+  if (this->state_ == WIFI_COMPONENT_STATE_STA_SCANNING || this->state_ == WIFI_COMPONENT_STATE_STA_CONNECTING ||
+      this->is_roaming_scan_active())
+    return false;
+
+  // Requesting results makes this a scan-results consumer: keep them after the scan
+  // (instead of freeing them on connect) and skip the driver-side SSID filter, so a
+  // single-network config still yields the full list.
+  this->keep_scan_results_ = true;
+
+  // Mark the scan as UI-owned before starting it: check_scanning_finished() must never
+  // treat these results as its own, otherwise it would kick off a reconnect.
+  this->manual_scan_ = true;
+  if (!this->wifi_scan_start_(this->passive_scan_)) {
+    this->manual_scan_ = false;
+    ESP_LOGD(TAG, "Scan request ignored, driver busy");
+    return false;
+  }
+
+  // Deliberately no state change: staying in the current state keeps
+  // check_scanning_finished() and the reconnect it performs out of this scan.
+  ESP_LOGD(TAG, "Scanning on request (state kept)");
+  return true;
 }
 
 /// Comparator for WiFi scan result sorting - determines which network should be tried first
@@ -2028,6 +2282,13 @@ void WiFiComponent::check_scanning_finished() {
     return;
   }
   this->scan_done_ = false;
+  // A scan requested by a scan-results consumer only exists to fill the results list;
+  // its results must not drive the connect state machine.
+  if (this->manual_scan_) {
+    this->manual_scan_ = false;
+    ESP_LOGD(TAG, "Scan requested by a consumer finished, keeping results");
+    return;
+  }
   // A driver filtered scan saw one SSID; a portal that started during it still needs a full scan
   this->has_completed_scan_after_captive_portal_start_ = !this->is_scan_driver_filtered_();
   this->retry_hidden_mode_ = RetryHiddenMode::SCAN_BASED;
@@ -2183,6 +2444,24 @@ void WiFiComponent::check_connecting_finished(uint32_t now) {
     this->num_retried_ = 0;
     this->print_connect_params_();
 
+    // A tentative (unsaved) network counts as confirmed only when we landed on exactly
+    // that network. If the component fell back to another saved network, the candidate
+    // is dropped instead of being written to flash.
+    if (!this->pending_wifi_ssid_.empty()) {
+      if (std::string(ssid_buf) == this->pending_wifi_ssid_) {
+        this->commit_pending_wifi_();
+      } else {
+        ESP_LOGW(TAG,
+                 "Connected to " LOG_SECRET("'%s'") " instead of " LOG_SECRET("'%s'")
+                            ", keeping the previously saved credentials",
+                 ssid_buf, this->pending_wifi_ssid_.c_str());
+        this->clear_pending_wifi_();
+        // Reloading rebuilds sta_ and may reconnect; defer it so this function finishes
+        // its own bookkeeping first and the state machine is never re-entered here.
+        this->set_timeout(1, [this]() { this->reload_saved_wifi_stas(); });
+      }
+    }
+
     // Reset roaming state on successful connection
     this->roaming_last_check_ = now;
     // Only preserve attempts if reconnecting after a failed roam attempt
@@ -2273,6 +2552,13 @@ void WiFiComponent::check_connecting_finished(uint32_t now) {
   if (status == WiFiSTAConnectStatus::ERROR_CONNECT_FAILED) {
     ESP_LOGW(TAG, "Connecting to network failed");
     this->retry_connect();
+    return;
+  }
+
+  // Status IDLE right after an attempt was started just means the driver has not reported
+  // the association yet (events are queued and drained here). Only treat it as a failure
+  // once the attempt had time to get going.
+  if (status == WiFiSTAConnectStatus::IDLE && now - this->action_started_ < WIFI_CONNECT_IDLE_GRACE_MS) {
     return;
   }
 
@@ -2691,6 +2977,22 @@ void WiFiComponent::advance_to_next_target_or_increment_retry_() {
 }
 
 void WiFiComponent::retry_connect() {
+  // A tentative candidate is a one-network request: retry it a few times, then give up and
+  // go back to the saved list. Without this the generic retry phases would walk through
+  // every saved network, taking the device off a working link for tens of seconds while the
+  // user is only trying one new network.
+  if (!this->pending_wifi_ssid_.empty() &&
+      ++this->pending_wifi_attempts_ >= PENDING_WIFI_MAX_ATTEMPTS) {
+    ESP_LOGW(TAG, "Giving up on candidate " LOG_SECRET("'%s'") " after %u attempts, reverting",
+             this->pending_wifi_ssid_.c_str(), this->pending_wifi_attempts_);
+    this->pending_wifi_attempts_ = 0;
+    // Defer: reloading the list may reconnect, and we must not re-enter the state machine
+    // from inside the retry bookkeeping. Cooldown parks the loop until the revert runs.
+    this->state_ = WIFI_COMPONENT_STATE_COOLDOWN;
+    this->action_started_ = millis();
+    this->set_timeout(1, [this]() { this->revert_pending_wifi_(); });
+    return;
+  }
   // Handle roaming state transitions - preserve attempts counter to prevent ping-pong
   // to unreachable APs after ROAMING_MAX_ATTEMPTS failures
   if (this->roaming_state_ == RoamingState::CONNECTING) {
@@ -3091,6 +3393,7 @@ void WiFiComponent::check_roaming_(uint32_t now) {
   this->roaming_attempts_++;
   ESP_LOGD(TAG, "Roam scan (%d dBm, attempt %u/%u)", rssi, this->roaming_attempts_, ROAMING_MAX_ATTEMPTS);
   this->roaming_state_ = RoamingState::SCANNING;
+  this->manual_scan_ = false;  // the roam scan owns the radio from here
   if (!this->wifi_scan_start_(this->passive_scan_)) {
     // Scan failed to start (e.g. busy) - don't get stuck in SCANNING forever
     ESP_LOGD(TAG, "Roam scan failed to start");
