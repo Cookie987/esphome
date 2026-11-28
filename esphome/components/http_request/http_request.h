@@ -861,8 +861,8 @@ template<typename... Ts> class HttpRequestSendAsyncAction : public HttpRequestSe
 #endif
 
     request.request_headers.reserve(this->request_headers_.size());
-    for (const auto &[key, val] : this->request_headers_) {
-      request.request_headers.push_back({key, val.value(x...)});
+    for (const auto &header : this->request_headers_) {
+      request.request_headers.push_back({header.name, header.value(x...)});
     }
   }
 

@@ -12,11 +12,17 @@ from esphome.components.esp32 import (
     VARIANT_ESP32S3,
     add_idf_sdkconfig_option,
     get_esp32_variant,
+    idf_version,
 )
+from esphome.config_helpers import filter_source_files_from_defines
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_OPENTHREAD
 from esphome.core import TimePeriodMilliseconds
 import esphome.final_validate as fv
+
+FILTER_SOURCE_FILES = filter_source_files_from_defines(
+    {"tick_overflow_guard.cpp": "USE_POWER_MANAGEMENT_TICK_OVERFLOW_GUARD"}
+)
 
 from .const import (
     CONF_ENABLE_LIGHT_SLEEP,
@@ -142,6 +148,9 @@ async def to_code(config):
         # this causes automatic light sleep if no tasks are pending
         add_idf_sdkconfig_option("CONFIG_FREERTOS_USE_TICKLESS_IDLE", True)
         add_idf_sdkconfig_option("CONFIG_IEEE802154_SLEEP_ENABLE", True)
+        # Kconfig's own "depends on" no-ops this where it doesn't apply: keeps a connected
+        # USB Serial/JTAG link (i.e. a host with the log console open) from being slept through.
+        add_idf_sdkconfig_option("CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION", True)
         if config.get(CONF_POWER_DOWN_PERIPHERALS):
             # There is a defined set of peripheral's that work with PM
             add_idf_sdkconfig_option(
@@ -152,6 +161,19 @@ async def to_code(config):
             add_idf_sdkconfig_option("CONFIG_ESP_SLEEP_POWER_DOWN_FLASH", True)
         if (itbs := config.get(CONF_IDLE_TIME_BEFORE_SLEEP)) is not None:
             add_idf_sdkconfig_option("CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP", itbs)
+        # Stop vTaskStepTick asserting on a tick overshoot after light sleep. IDF 6.0.1
+        # builds this in; older versions get the backport in tick_overflow_guard.cpp.
+        # CONFIG_FREERTOS_USE_TICKLESS_IDLE is dropped by Kconfig on chips without light
+        # sleep support (H4/H21 on 5.5), where vApplicationSleep() does not exist either.
+        if idf_version() >= cv.Version(6, 0, 1):
+            add_idf_sdkconfig_option(
+                "CONFIG_PM_LIGHTSLEEP_TICK_OVERFLOW_PROTECTION", True
+            )
+        else:
+            cg.add_define("USE_POWER_MANAGEMENT_TICK_OVERFLOW_GUARD")
+            for symbol in ("vApplicationSleep", "vTaskStepTick"):
+                cg.add_build_flag(f"-Wl,--wrap={symbol}")
+                cg.add_build_flag(f"-Wl,--undefined=__wrap_{symbol}")
 
 
 def _pm_recursive_validator(value):
