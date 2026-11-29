@@ -21,13 +21,9 @@ from ..automation import action_to_code
 from ..defines import (
     CONF_ALIGN_TO,
     CONF_CLICKABLE,
-    CONF_ITEMS,
-    CONF_LIST_BUTTON,
-    CONF_LIST_TEXT,
     CONF_MAIN,
     CONF_PAD_ROW,
     CONF_SCROLLBAR,
-    CONF_SELECTED,
     CONF_WIDGETS,
     LV_EVENT_TRIGGERS,
     SWIPE_TRIGGERS,
@@ -44,19 +40,15 @@ from ..lvcode import (
     LvCountdown,
     lv,
     lv_add,
-    lv_assign,
     lv_expr,
     lv_obj,
-    lv_Pvariable,
 )
 from ..schemas import (
     ALL_STYLES,
     WIDGET_TYPES,
     any_widget_schema,
     apply_style_driven_defines,
-    automation_schema,
     container_schema_value,
-    part_schema,
     remap_property,
 )
 from ..trigger import add_trigger
@@ -84,26 +76,6 @@ CONF_ON_ADD = "on_add"
 CONF_ON_REMOVE = "on_remove"
 
 lv_list_t = LvType("lv_list_t")
-
-# Mock widget types for statically-configured list items (styled via parts,
-# not registered as real widgets).
-lv_list_button_t = LvType("lv_list_btn_t")
-lv_list_text_t = LvType("lv_list_text_t")
-
-list_button_spec = WidgetType(
-    CONF_LIST_BUTTON, lv_list_button_t, (CONF_MAIN, CONF_SELECTED), is_mock=True
-)
-
-list_text_spec = WidgetType(CONF_LIST_TEXT, lv_list_text_t, (CONF_MAIN,), is_mock=True)
-
-LIST_ITEM_SCHEMA = cv.Schema(
-    {
-        cv.Optional(CONF_ID): cv.declare_id(lv_obj_t),
-        cv.Required(CONF_TEXT): lv_text,
-        cv.Optional(CONF_LIST_BUTTON): part_schema(list_button_spec.parts),
-        cv.Optional(CONF_LIST_TEXT): part_schema(list_text_spec.parts),
-    }
-).extend(automation_schema(lv_list_button_t))
 
 
 @dataclass
@@ -166,7 +138,6 @@ LIST_SCHEMA = cv.Schema(
 
 LIST_CREATE_SCHEMA = LIST_SCHEMA.extend(
     {
-        cv.Optional(CONF_ITEMS): cv.ensure_list(LIST_ITEM_SCHEMA),
         cv.Optional(CONF_ON_ADD): automation.validate_automation(
             {
                 cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
@@ -209,64 +180,6 @@ class ListType(WidgetType):
         triggers = _declare_list_triggers(config[CONF_ID])
         triggers.on_add.extend(on_add)
         triggers.on_remove.extend(on_remove)
-
-    async def to_code(self, w: Widget, config: dict) -> None:
-        # Statically-configured items: built at codegen time via lv_list_add_btn/
-        # lv_list_add_text. Item-level automations (e.g. on_click) are wired later by
-        # generate_triggers(), which scans the widget map.
-        if not (items := config.get(CONF_ITEMS)):
-            return
-        for item_config in items:
-            item_text = item_config[CONF_TEXT]
-            text_value = await lv_text.process(item_text)
-            item_id = item_config.get(CONF_ID)
-
-            if CONF_LIST_BUTTON in item_config:
-                # Add button item with NULL icon
-                creator = lv_expr.list_add_btn(w.obj, cg.nullptr, text_value)
-                button_style = item_config[CONF_LIST_BUTTON]
-                if item_id is not None:
-                    btn_var = lv_Pvariable(lv_obj_t, item_id)
-                    lv_assign(btn_var, creator)
-                    btn_widget = Widget.create(item_id, btn_var, list_button_spec, item_config)
-                    if button_style:
-                        await set_obj_properties(btn_widget, button_style)
-                else:
-                    # create as an anonymous call (no id)
-                    lv_add(creator)
-                    if button_style:
-                        with LocalVariable(
-                            "list_btn", lv_obj_t, lv_expr.obj_get_child(w.obj, -1)
-                        ) as btn_obj:
-                            btn_widget_local = Widget(btn_obj, list_button_spec)
-                            await set_obj_properties(btn_widget_local, button_style)
-            elif CONF_LIST_TEXT in item_config:
-                # Add text item
-                creator = lv_expr.list_add_text(w.obj, text_value)
-                text_style = item_config[CONF_LIST_TEXT]
-                if item_id is not None:
-                    txt_var = lv_Pvariable(lv_obj_t, item_id)
-                    lv_assign(txt_var, creator)
-                    txt_widget = Widget.create(item_id, txt_var, list_text_spec, item_config)
-                    if text_style:
-                        await set_obj_properties(txt_widget, text_style)
-                else:
-                    lv_add(creator)
-                    if text_style:
-                        with LocalVariable(
-                            "list_text", lv_obj_t, lv_expr.obj_get_child(w.obj, -1)
-                        ) as text_obj:
-                            text_widget = Widget(text_obj, list_text_spec)
-                            await set_obj_properties(text_widget, text_style)
-            else:
-                # Default to text if no specific type specified
-                creator = lv_expr.list_add_text(w.obj, text_value)
-                if item_id is not None:
-                    txt_var = lv_Pvariable(lv_obj_t, item_id)
-                    lv_assign(txt_var, creator)
-                    Widget.create(item_id, txt_var, list_text_spec, item_config)
-                else:
-                    lv_add(creator)
 
 
 list_spec = ListType()

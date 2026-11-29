@@ -394,7 +394,9 @@ class Display : public PollingComponent {
   /// Start an async pixel write if supported. Returns true if async transfer started.
   virtual bool start_async_write(int x_start, int y_start, int w, int h, const uint8_t *ptr, ColorOrder order,
                                  ColorBitness bitness, bool big_endian, int x_offset, int y_offset, int x_pad) {
-    this->draw_pixels_at(x_start, y_start, w, h, ptr, order, bitness, big_endian, x_offset, y_offset, x_pad);
+    // Go through draw_pixels_internal() rather than the deprecated color-order overload above,
+    // so a driver that only overrides the internal form still gets the block.
+    this->draw_pixels_internal(x_start, y_start, w, h, ptr, bitness, big_endian, x_offset, y_offset, x_pad);
     return false;
   }
 

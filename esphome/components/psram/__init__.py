@@ -234,8 +234,10 @@ async def to_code(config: ConfigType) -> None:
 
     add_idf_sdkconfig_option("CONFIG_SOC_SPIRAM_SUPPORTED", True)
     add_idf_sdkconfig_option("CONFIG_SPIRAM", True)
-    add_idf_sdkconfig_option("CONFIG_SPIRAM_USE", True)
-    add_idf_sdkconfig_option("CONFIG_SPIRAM_USE_CAPS_ALLOC", True)
+    # `CONFIG_SPIRAM_USE` is a Kconfig *choice*, not a boolean: assigning it sets nothing and
+    # leaves every member option unselected, which lets a config-supplied member fight this one
+    # ("Choice SPIRAM_USE has multiple active selections"). Select exactly one member instead.
+    add_idf_sdkconfig_option("CONFIG_SPIRAM_USE_MALLOC", True)
     add_idf_sdkconfig_option(
         "CONFIG_SPIRAM_IGNORE_NOTFOUND", config[CONF_IGNORE_NOT_FOUND]
     )

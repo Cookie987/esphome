@@ -91,9 +91,10 @@ StringRef MQTTComponent::get_default_topic_for_to_(std::span<char, MQTT_DEFAULT_
   StringRef object_id = this->get_default_object_id_to_(object_id_buf);
 
   char *p = buf.data();
-  const auto mac = get_mac_address();
+  char mac[MAC_ADDRESS_BUFFER_SIZE];
+  get_mac_address_into_buffer(mac);
   p = append_str(p, "lemonade/", strlen("lemonade/"));
-  p = append_str(p, mac.c_str(), mac.length());
+  p = append_str(p, mac, strlen(mac));
   p = append_char(p, '/');
   p = append_str(p, topic_prefix.data(), topic_prefix.size());
   p = append_char(p, '/');
