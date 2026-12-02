@@ -1,4 +1,5 @@
 import importlib
+import os
 from pathlib import Path
 import pkgutil
 import re
@@ -197,9 +198,16 @@ def generate_lv_conf_h():
         m.group(1) for flag in build_flags for m in re.finditer(define_pattern, flag)
     }
 
-    # Get the defines that are actually used based on the config,
-    lv_defines = df.get_defines()
-    clashes = defines_from_flags & lv_defines.keys()
+    # Every widget is compiled in by default - see df.WIDGET_DEFINES - so a widget that
+    # only gets created at runtime (Lua, a lambda) is available without being listed in
+    # the config. df.ALWAYS_ENABLED_DEFINES holds the non-widget features switched on the
+    # same way. Defines the config sets itself win over these defaults.
+    lv_defines = dict.fromkeys((*df.WIDGET_DEFINES, *df.ALWAYS_ENABLED_DEFINES), "1")
+    config_defines = df.get_defines()
+    lv_defines.update(config_defines)
+    # Only a define the config itself sets can clash with a build flag; the defaults above
+    # always agree with an explicit LV_USE_...=1.
+    clashes = defines_from_flags & config_defines.keys()
     if clashes:
         LOGGER.warning(
             "Some defines are set both by ESPHome build flags and by LVGL configuration which may lead to unexpected behavior: %s",
@@ -383,7 +391,13 @@ async def to_code(configs):
             df.add_define("LV_DRAW_BUF_ALIGN", "64")
         else:
             df.add_define("LV_DRAW_BUF_ALIGN", "32")
-        add_idf_component(name="lvgl/lvgl", repo="https://github.com/Cookie987/lvgl")
+        # Developer override: point the component manager at a local checkout of
+        # the fork (e.g. when working on the IME) instead of cloning GitHub.
+        lvgl_local = os.environ.get("ESPHOME_LVGL_PATH")
+        if lvgl_local:
+            add_idf_component(name="lvgl/lvgl", path=lvgl_local)
+        else:
+            add_idf_component(name="lvgl/lvgl", repo="https://github.com/Cookie987/lvgl")
     else:
         df.add_define("LV_DRAW_BUF_ALIGN", "1")
         # Non-ESP32 builds use the fork's PlatformIO wrapper around the same LVGL.

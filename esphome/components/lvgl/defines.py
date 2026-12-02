@@ -927,6 +927,28 @@ def get_part_state_selector(part: str, state: str) -> MockObj:
 
 
 # fmt: off
+# Widget macros are all enabled in lv_conf.h by default, whether or not the config uses
+# them, so that any widget can be created at runtime (from Lua, a lambda, or a config
+# changed later on) without having to enable it first. Widgets ESPHome has no YAML wrapper
+# for are listed too - their LVGL API is still available to code. Widgets needing an
+# external library (GIF, Lottie, FFmpeg) are left out.
+WIDGET_DEFINES = (
+    "LV_USE_ANIMIMG", "LV_USE_ARC", "LV_USE_ARCLABEL", "LV_USE_BAR", "LV_USE_BARCODE", "LV_USE_BUTTON",
+    "LV_USE_BUTTONMATRIX", "LV_USE_CALENDAR", "LV_USE_CALENDAR_HEADER_ARROW", "LV_USE_CALENDAR_HEADER_DROPDOWN",
+    "LV_USE_CALENDAR_CHINESE",
+    "LV_USE_CANVAS", "LV_USE_CHART", "LV_USE_CHECKBOX", "LV_USE_DROPDOWN", "LV_USE_IMAGE", "LV_USE_IMAGEBUTTON",
+    "LV_USE_KEYBOARD", "LV_USE_LABEL", "LV_USE_LED", "LV_USE_LINE", "LV_USE_LIST", "LV_USE_MENU", "LV_USE_MSGBOX",
+    "LV_USE_QRCODE", "LV_USE_ROLLER", "LV_USE_SCALE", "LV_USE_SLIDER", "LV_USE_SPAN", "LV_USE_SPINBOX",
+    "LV_USE_SPINNER", "LV_USE_SWITCH", "LV_USE_TABLE", "LV_USE_TABVIEW", "LV_USE_TEXTAREA", "LV_USE_TILEVIEW",
+    "LV_USE_WIN",
+)
+
+# Non-widget features that are switched on regardless of the config: object ids and names
+# (so a widget can be looked up by name at runtime) and the two layout engines.
+ALWAYS_ENABLED_DEFINES = (
+    "LV_USE_OBJ_ID", "LV_USE_OBJ_ID_BUILTIN", "LV_USE_OBJ_NAME", "LV_USE_FLEX", "LV_USE_GRID","LV_LABEL_LONG_TXT_HINT","LV_USE_OBSERVER"
+)
+
 LV_COLOR_FORMATS = (
     "RGB565", "RGB565_SWAPPED", "RGB565A8", "RGB888", "XRGB8888", "ARGB8888", "ARGB8888_PREMULTIPLIED", "L8", "AL88",
     "A8", "I1",
